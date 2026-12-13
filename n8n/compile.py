@@ -1,7 +1,9 @@
-"""Translate a bounded, single-item n8n workflow to NexOS freestanding C."""
+"""Translate a bounded, single-item n8n workflow to NexOS bytecode."""
 import json
 import re
 import sys
+import struct
+import zlib
 from pathlib import Path
 
 
@@ -14,7 +16,7 @@ def literal(value):
     check(isinstance(value, str) and len(value.encode()) <= 255 and
           not value.startswith('=') and all(c.isprintable() for c in value),
           "chaîne littérale imprimable de 255 octets maximum attendue")
-    return '"' + ''.join('\\%03o' % b for b in value.encode()) + '"'
+    return value.encode() + b'\0'
 
 
 def compile_flow(flow):
@@ -30,7 +32,7 @@ def compile_flow(flow):
 
     def field(key):
         check(re.fullmatch('[a-zA-Z_][a-zA-Z_0-9]{0,47}', key), "champ simple requis")
-        return 'v%d' % fields.setdefault(key, len(fields))
+        return fields.setdefault(key, len(fields))
 
     for name, n in nodes.items():
         check(not any(n.get(k) for k in ('disabled','credentials','executeOnce','retryOnFail','continueOnFail'))
@@ -45,16 +47,16 @@ def compile_flow(flow):
         graph[name] = []
         for port in branches:
             check(len(port) <= 1, "diffusion multiple non prise en charge")
-            target = 'done'
+            target = 255
             if port:
                 link = port[0]
                 dst = link['node']
                 check(link['type'] == 'main' and link['index'] == 0 and dst in nodes, "liaison invalide")
                 graph[name].append(dst)
-                target = 'step%d' % index[dst]
+                target = index[dst]
             targets.append(target)
-        targets += ['done','done']
-        code.append('step%d: {' % index[name])
+        targets += [255, 255]
+        op_id, payload = 0, b''
         if kind == 'n8n-nodes-base.manualTrigger':
             starts.append(name)
         elif kind == 'n8n-nodes-base.set':
@@ -64,11 +66,12 @@ def compile_flow(flow):
             for a in p['assignments']['assignments']:
                 key = field(a['name'])
                 check(a['type'] == 'string' and key not in assignments, 'affectation string unique requise')
-                assignments[key] = literal(a['value'])
-            if not p.get('includeOtherFields',False):
-                code.append('    clear_fields();')
-            for key, value in assignments.items():
-                code.append('    %s = %s;' % (key, value))
+                value = a['value']
+                ref = re.fullmatch(r'=\{\{\s*\$json\.(\w+)\s*\}\}', value)
+                assignments[key] = bytes([field(ref[1])]) if ref else b'\xff' + literal(value)
+            check(type(p.get('includeOtherFields', False)) is bool, 'includeOtherFields bool requis')
+            op_id = 2 if p.get('includeOtherFields') else 1
+            payload = b''.join(bytes([key]) + val for key,val in assignments.items())
         elif kind == 'n8n-nodes-base.if':
             c = p['conditions']
             check(2 <= n['typeVersion'] < 3 and len(c['conditions']) == 1 and
@@ -77,21 +80,24 @@ def compile_flow(flow):
             rule = c['conditions'][0]
             m = re.fullmatch(r'=\{\{\s*\$json\.(\w+)\s*\}\}', rule['leftValue'])
             op = rule['operator']
-            check(m and op['type']=='string' and op['operation'] in ('equals','notEquals'), 'IF string non reconnu')
+            check(m and op['type']=='string' and op['operation'] in ('equals','notEquals','contains','notContains'), 'IF string non reconnu')
             key = field(m[1])
-            cmp = '==' if op['operation']=='equals' else '!='
-            code += [f'    if (!{key}) {{ u_puts("Missing field: {m[1]}\\n"); return; }}',
-                     f'    if (u_strcmp({key}, {literal(rule["rightValue"])}) {cmp} 0) goto {targets[0]};']
-            targets.pop(0)
+            op_id = 11 if op['operation'] in ('contains','notContains') else 3
+            if op['operation'] in ('notEquals','notContains'):
+                targets[:2] = targets[1::-1]
+            payload = bytes([key]) + literal(rule['rightValue'])
         elif kind == 'n8n-nodes-base.stopAndError':
             check(p.get('errorType','errorMessage')=='errorMessage', 'message texte requis')
-            code.append('    u_puts("Error: " %s "\\n"); return;' % literal(p['errorMessage']))
+            op_id, payload = 4, literal(p['errorMessage'])
         elif kind == 'n8n-nodes-nexos.nexOs':
-            check(p.get('operation','system') == 'system', 'seul system est disponible en EL0')
-            code.append('    print_sysinfo();')
+            operations = ['system','network','services','storage','ai/status','tasks']
+            operation = p.get('operation','system')
+            op_id = 5 + operations.index(operation)
+            payload = bytes([field('operation'),field('data')]) + literal(operation)
         else:
             check(kind == 'n8n-nodes-base.noOp', 'type non pris en charge: ' + kind)
-        code += ['    goto %s;' % targets[0], '}']
+        check(len(fields)<=64 and len(payload)<4096, 'workflow trop grand')
+        code.append(struct.pack('<BBBH',op_id,*targets[:2],len(payload)) + payload)
 
     check(len(starts)==1 and len(fields)<=64, "un Manual Trigger et 64 champs maximum")
     seen = set()
@@ -103,17 +109,25 @@ def compile_flow(flow):
                 visit(dst, path | {name})
     visit(starts[0], set())
     check(len(seen)==len(nodes), 'nœud inaccessible')
-    return '\n'.join(['/* Generated by n8n/compile.py */'] +
-        [f'static const char *v{i};' for i in fields.values()] +
-        ['static void clear_fields(void) {'] + [f'    v{i} = NULL;' for i in fields.values()] +
-        ['}', 'static void run_n8n(void) {','    clear_fields();',f'    goto step{index[starts[0]]};'] +
-        code + ['done:', '    u_puts("Result\\n");'] +
-        [f'    if (v{i}) {{ u_puts("{k}="); u_puts(v{i}); u_puts("\\n"); }}' for k,i in fields.items()] + ['}', ''])
+    names = b''.join(literal(k) for k in fields)
+    body = bytes([len(nodes),index[starts[0]],len(fields)]) + names + b''.join(code)
+    check(len(body)+8 < 4096, 'limite de 4095 octets dépassée')
+    return b'NXF1' + struct.pack('<I',zlib.crc32(body)) + body
+
+
+def header(blob):
+    return 'static const unsigned char builtin_flow[] = {\n' + ''.join(
+        '    ' + ', '.join(map(str,blob[i:i+16])) + ',\n'
+        for i in range(0,len(blob),16)) + '};\n'
 
 
 if __name__ == '__main__':
     try:
         src, dst = sys.argv[1:]
-        Path(dst).write_text(compile_flow(json.loads(Path(src).read_text())))
+        blob = compile_flow(json.loads(Path(src).read_text()))
+        if dst.endswith('.h'):
+            Path(dst).write_text(header(blob))
+        else:
+            Path(dst).write_bytes(blob)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
         sys.exit(f'n8n: {exc}')

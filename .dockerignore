@@ -1,0 +1,7 @@
+*
+!n8n/
+n8n/*
+!n8n/package.json
+!n8n/*.js
+!n8n/example.json
+!start.sh
