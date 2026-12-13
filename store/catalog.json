@@ -1,0 +1,53 @@
+{
+  "format": "NXF1",
+  "apps": [
+    {
+      "id": "NX000001",
+      "name": "Système",
+      "description": "Consulter la mémoire et le temps de fonctionnement.",
+      "version": "1.0.0",
+      "size": 95,
+      "sha256": "315006911dbd1281c6b8122f9a4f2fa52c96fa00a9237d6219548b8f85b76fbc"
+    },
+    {
+      "id": "NX000002",
+      "name": "Réseau",
+      "description": "Afficher les interfaces et la configuration IP.",
+      "version": "1.0.0",
+      "size": 96,
+      "sha256": "ce4f8074ff74118e1fcb18436d40508f4454b5b754c6116c16b1abd3e0b24010"
+    },
+    {
+      "id": "NX000003",
+      "name": "Stockage",
+      "description": "Lister les fichiers du disque FAT32.",
+      "version": "1.0.0",
+      "size": 96,
+      "sha256": "e711cfed0acd9a47561bba8aef44ff8fc83adc26ba1dbaea039b1828aae3eff9"
+    },
+    {
+      "id": "NX000004",
+      "name": "Services",
+      "description": "Consulter les services et leur état.",
+      "version": "1.0.0",
+      "size": 97,
+      "sha256": "0fd9b513f26aac2c6987a635ac046c4818eabaf43be479ed80bb312440fb1897"
+    },
+    {
+      "id": "NX000005",
+      "name": "Tâches",
+      "description": "Afficher les tâches et le résumé système.",
+      "version": "1.0.0",
+      "size": 94,
+      "sha256": "cbbca68bbb03f610fa20aa6ac554f18735c0ffca77387e02a47f7dcb10ed62f7"
+    },
+    {
+      "id": "NX000006",
+      "name": "NexOS AI",
+      "description": "Vérifier l’état du moteur IA local.",
+      "version": "1.0.0",
+      "size": 98,
+      "sha256": "cb762339aefbd6a081f54c6b3b8bc64298e7388d413b82d5402a7aa60c41da96"
+    }
+  ]
+}

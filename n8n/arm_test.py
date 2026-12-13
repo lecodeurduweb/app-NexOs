@@ -35,6 +35,8 @@ def syscall(uc, interrupt, _):
     elif nr == 2:
         uc.emu_stop()
         return
+    elif nr == 31:
+        result = 0
     elif nr == 4:
         result = 1
     elif nr == 5:

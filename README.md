@@ -1,5 +1,9 @@
 # App NexOs
 
+## [Catalogue NexOS Store](store/)
+
+Sur NexOS avec le Store intégré, ouvrir **Store** dans le tableau de bord HTTPS administrateur. Les applications installées sur disque restent utilisables hors ligne. Le correctif historique de ce dépôt est réservé à la version f822525 sans Store.
+
 Deux modes d’exécution pour [NexOs](https://github.com/lecodeurduweb/NexOs), base f822525.
 
 | Besoin | Installation |
