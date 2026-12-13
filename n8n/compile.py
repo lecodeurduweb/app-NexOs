@@ -1,0 +1,119 @@
+"""Translate a bounded, single-item n8n workflow to NexOS freestanding C."""
+import json
+import re
+import sys
+from pathlib import Path
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def literal(value):
+    check(isinstance(value, str) and len(value.encode()) <= 255 and
+          not value.startswith('=') and all(c.isprintable() for c in value),
+          "chaîne littérale imprimable de 255 octets maximum attendue")
+    return '"' + ''.join('\\%03o' % b for b in value.encode()) + '"'
+
+
+def compile_flow(flow):
+    nodes = {n['name']: n for n in flow['nodes']}
+    check(0 < len(nodes) == len(flow['nodes']) <= 64, "1 à 64 noms uniques")
+    edges = flow['connections']
+    check(edges.keys() <= nodes.keys(), "source inconnue")
+    index = {name: i for i, name in enumerate(nodes)}
+    fields = {}
+    starts = []
+    code = []
+    graph = {}
+
+    def field(key):
+        check(re.fullmatch('[a-zA-Z_][a-zA-Z_0-9]{0,47}', key), "champ simple requis")
+        return 'v%d' % fields.setdefault(key, len(fields))
+
+    for name, n in nodes.items():
+        check(not any(n.get(k) for k in ('disabled','credentials','executeOnce','retryOnFail','continueOnFail'))
+              and n.get('onError','stopWorkflow') == 'stopWorkflow', name + ': options incompatibles')
+        kind = n['type']
+        p = n['parameters']
+        out = edges.get(name, {})
+        branches = out.get('main', [])
+        check(out.keys() <= {'main'} and len(branches) <= (2 if kind == 'n8n-nodes-base.if' else 1),
+              name + ': sorties invalides')
+        targets = []
+        graph[name] = []
+        for port in branches:
+            check(len(port) <= 1, "diffusion multiple non prise en charge")
+            target = 'done'
+            if port:
+                link = port[0]
+                dst = link['node']
+                check(link['type'] == 'main' and link['index'] == 0 and dst in nodes, "liaison invalide")
+                graph[name].append(dst)
+                target = 'step%d' % index[dst]
+            targets.append(target)
+        targets += ['done','done']
+        code.append('step%d: {' % index[name])
+        if kind == 'n8n-nodes-base.manualTrigger':
+            starts.append(name)
+        elif kind == 'n8n-nodes-base.set':
+            check(3 <= n['typeVersion'] < 4 and p.keys() <= {'assignments','includeOtherFields','options','mode'}
+                  and not p.get('options') and p.get('mode','manual') == 'manual', name + ': Set v3 manuel requis')
+            assignments = {}
+            for a in p['assignments']['assignments']:
+                key = field(a['name'])
+                check(a['type'] == 'string' and key not in assignments, 'affectation string unique requise')
+                assignments[key] = literal(a['value'])
+            if not p.get('includeOtherFields',False):
+                code.append('    clear_fields();')
+            for key, value in assignments.items():
+                code.append('    %s = %s;' % (key, value))
+        elif kind == 'n8n-nodes-base.if':
+            c = p['conditions']
+            check(2 <= n['typeVersion'] < 3 and len(c['conditions']) == 1 and
+                  c.get('options',{}).get('caseSensitive', True) is True and not p.get('options')
+                  and not p.get('looseTypeValidation'), 'IF v2 sensible à la casse requis')
+            rule = c['conditions'][0]
+            m = re.fullmatch(r'=\{\{\s*\$json\.(\w+)\s*\}\}', rule['leftValue'])
+            op = rule['operator']
+            check(m and op['type']=='string' and op['operation'] in ('equals','notEquals'), 'IF string non reconnu')
+            key = field(m[1])
+            cmp = '==' if op['operation']=='equals' else '!='
+            code += [f'    if (!{key}) {{ u_puts("Missing field: {m[1]}\\n"); return; }}',
+                     f'    if (u_strcmp({key}, {literal(rule["rightValue"])}) {cmp} 0) goto {targets[0]};']
+            targets.pop(0)
+        elif kind == 'n8n-nodes-base.stopAndError':
+            check(p.get('errorType','errorMessage')=='errorMessage', 'message texte requis')
+            code.append('    u_puts("Error: " %s "\\n"); return;' % literal(p['errorMessage']))
+        elif kind == 'n8n-nodes-nexos.nexOs':
+            check(p.get('operation','system') == 'system', 'seul system est disponible en EL0')
+            code.append('    print_sysinfo();')
+        else:
+            check(kind == 'n8n-nodes-base.noOp', 'type non pris en charge: ' + kind)
+        code += ['    goto %s;' % targets[0], '}']
+
+    check(len(starts)==1 and len(fields)<=64, "un Manual Trigger et 64 champs maximum")
+    seen = set()
+    def visit(name, path):
+        check(name not in path, 'cycle détecté')
+        if name not in seen:
+            seen.add(name)
+            for dst in graph[name]:
+                visit(dst, path | {name})
+    visit(starts[0], set())
+    check(len(seen)==len(nodes), 'nœud inaccessible')
+    return '\n'.join(['/* Generated by n8n/compile.py */'] +
+        [f'static const char *v{i};' for i in fields.values()] +
+        ['static void clear_fields(void) {'] + [f'    v{i} = NULL;' for i in fields.values()] +
+        ['}', 'static void run_n8n(void) {','    clear_fields();',f'    goto step{index[starts[0]]};'] +
+        code + ['done:', '    u_puts("Result\\n");'] +
+        [f'    if (v{i}) {{ u_puts("{k}="); u_puts(v{i}); u_puts("\\n"); }}' for k,i in fields.items()] + ['}', ''])
+
+
+if __name__ == '__main__':
+    try:
+        src, dst = sys.argv[1:]
+        Path(dst).write_text(compile_flow(json.loads(Path(src).read_text())))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+        sys.exit(f'n8n: {exc}')

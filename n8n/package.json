@@ -1,0 +1,12 @@
+{
+  "name": "n8n-nodes-nexos",
+  "version": "0.1.0",
+  "description": "Read NexOS diagnostics over HTTPS",
+  "keywords": ["n8n-community-node-package"],
+  "files": ["NexOs.node.js", "NexOsApi.credentials.js"],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "nodes": ["NexOs.node.js"],
+    "credentials": ["NexOsApi.credentials.js"]
+  }
+}

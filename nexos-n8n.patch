@@ -1,0 +1,507 @@
+diff --git a/n8n/NexOs.node.js b/n8n/NexOs.node.js
+new file mode 100644
+index 0000000..d3eaf2a
+--- /dev/null
++++ b/n8n/NexOs.node.js
+@@ -0,0 +1,35 @@
++const paths = new Map([
++  ['system','System'], ['network','Network'], ['storage','Storage'],
++  ['tasks','Tasks'], ['services','Services'], ['ai/status','AI Status'],
++]);
++exports.NexOs = class NexOs {
++  description = {
++    displayName:'NexOS', name:'nexOs', group:['input'], version:1,
++    defaults:{name:'NexOS'}, inputs:['main'], outputs:['main'],
++    description:'Read NexOS diagnostics',
++    credentials:[{name:'nexOsApi', required:true}],
++    properties:[{
++      displayName:'Operation', name:'operation', type:'options', default:'system',
++      options:Array.from(paths, ([value,name]) => ({value,name,action:'Read '+name})),
++    }],
++  };
++
++  async execute() {
++    const results = [];
++    for (const [i] of this.getInputData().entries()) {
++      const {url,token} = await this.getCredentials('nexOsApi', i);
++      const server = new URL(url);
++      const operation = this.getNodeParameter('operation', i);
++      if (server.protocol !== 'https:' || server.username || server.password ||
++          server.pathname !== '/' || server.search || server.hash || !paths.has(operation) || !token)
++        throw new Error('Invalid NexOS origin, session or operation');
++      const data = await this.helpers.httpRequest({
++        method:'GET', url:server.origin+'/api/v1/'+operation,
++        headers:{Authorization:'Bearer '+token}, json:true,
++        disableFollowRedirect:true, timeout:10000,
++      });
++      results.push({json:{operation,data}, pairedItem:{item:i}});
++    }
++    return [results];
++  }
++};
+diff --git a/n8n/NexOsApi.credentials.js b/n8n/NexOsApi.credentials.js
+new file mode 100644
+index 0000000..2fff8d8
+--- /dev/null
++++ b/n8n/NexOsApi.credentials.js
+@@ -0,0 +1,8 @@
++exports.NexOsApi = class NexOsApi {
++  name = 'nexOsApi';
++  displayName = 'NexOS API';
++  properties = [
++    {displayName:'Server URL', name:'url', type:'string', default:'', placeholder:'https://nexos.local', required:true},
++    {displayName:'Session Token', name:'token', type:'string', typeOptions:{password:true}, default:'', required:true},
++  ];
++};
+diff --git a/n8n/README.md b/n8n/README.md
+new file mode 100644
+index 0000000..11adb87
+--- /dev/null
++++ b/n8n/README.md
+@@ -0,0 +1,30 @@
++# NexOS et n8n — prototype 0.1
++
++Base lecodeurduweb/NexOs, révision f822525. Depuis la racine du dépôt propre, appliquer le fichier avec `git apply /chemin/nexos-n8n.patch`. Le ZIP des sources contient déjà les modifications.
++
++## Exécution locale sans Node.js
++
++Le shell UART contient un workflow compilé à la fois. Le diagnostic fourni est déjà intégré. Pour le remplacer, exporter le workflow JSON depuis n8n et remplacer le chemin de l'exemple ci-dessous. Utiliser uniquement des workflows de confiance, sans secrets. Les valeurs sont visibles dans le binaire et sur UART.
++
++```sh
++python3 n8n/compile.py n8n/example.json userspace/workflow.h &&
++./build.sh all
++python3 scripts/mk_test_disk.py build/test_disk.img
++./run.sh
++```
++
++Utiliser le disque de test uniquement sur une installation neuve. Voir docs/BUILD.md pour les dépendances. Au prompt nexos#, taper `n8n`. L’exemple définit mode=status, évalue IF et affiche les informations système puis Result et mode=status. Changer status en bad dans Config et recompiler pour obtenir Error: Invalid mode.
++
++Le compilateur suit les connexions main, avec un item, 64 nœuds, 64 champs simples et 255 octets imprimables par valeur au maximum. Manual Trigger, Edit Fields (Set v3 manuel, chaînes littérales), IF v2 (une comparaison equals ou notEquals de {{ $json.champ }} à une chaîne, sensible à la casse), No Operation, Stop And Error (message) et NexOS System. Un champ absent interrompt IF. Le diagnostic local écrit sur UART et conserve les champs entrants. Le nœud distant renvoie operation et data. Les identifiants n8n ne sont pas acceptés par le compilateur. Utiliser l'exemple avant d'y associer un compte.
++
++Aucun serveur n8n, moteur JavaScript, npm, éditeur, webhook, planificateur ou historique embarqué. Pas de boucles, de diffusion multiple ni de prise en charge générale des expressions. Certains paramètres avancés peuvent être ignorés. Vérifier la sortie avant utilisation.
++
++## Nœud pour n8n auto-hébergé
++
++Sur la machine exécutant n8n, placer le paquet dans un répertoire accessible. Avec le compte du service, dans son répertoire de données, créer le sous-dossier nodes si nécessaire puis y exécuter `npm install /chemin/n8n-nodes-nexos-0.1.0.tgz`. Redémarrer n8n avec les nœuds communautaires activés. Pour reconstruire le paquet, lancer `npm pack` dans n8n/ du dépôt.
++
++Importer example.json. Dans NexOS, créer un identifiant NexOS API avec l’origine HTTPS du serveur et le jeton de session obtenu via POST /api/login (Basic, champ token de la réponse). Renouveler à expiration. Le certificat doit être reconnu par Node.js et correspondre au nom du serveur. Prévoir un relais HTTPS de confiance si nécessaire. Les opérations GET couvrent système, réseau, stockage, tâches, services et état IA selon les droits de la session.
++
++## Vérification
++
++Depuis la racine, avant de remplacer l’exemple, lancer `python3 -B n8n/test.py` et `node n8n/test.js`. Le premier compile le C sur l’hôte avec diagnostic simulé. Le second simule les appels HTTP. Le shell a également été compilé et lié en ELF AArch64 avec Zig 0.13. Démarrage QEMU, carte Pi, compilation complète GNU/Rust et chargement du paquet dans n8n restent à vérifier.
+diff --git a/n8n/compile.py b/n8n/compile.py
+new file mode 100644
+index 0000000..296eb24
+--- /dev/null
++++ b/n8n/compile.py
+@@ -0,0 +1,119 @@
++"""Translate a bounded, single-item n8n workflow to NexOS freestanding C."""
++import json
++import re
++import sys
++from pathlib import Path
++
++
++def check(ok, reason):
++    if not ok:
++        raise ValueError(reason)
++
++
++def literal(value):
++    check(isinstance(value, str) and len(value.encode()) <= 255 and
++          not value.startswith('=') and all(c.isprintable() for c in value),
++          "chaîne littérale imprimable de 255 octets maximum attendue")
++    return '"' + ''.join('\\%03o' % b for b in value.encode()) + '"'
++
++
++def compile_flow(flow):
++    nodes = {n['name']: n for n in flow['nodes']}
++    check(0 < len(nodes) == len(flow['nodes']) <= 64, "1 à 64 noms uniques")
++    edges = flow['connections']
++    check(edges.keys() <= nodes.keys(), "source inconnue")
++    index = {name: i for i, name in enumerate(nodes)}
++    fields = {}
++    starts = []
++    code = []
++    graph = {}
++
++    def field(key):
++        check(re.fullmatch('[a-zA-Z_][a-zA-Z_0-9]{0,47}', key), "champ simple requis")
++        return 'v%d' % fields.setdefault(key, len(fields))
++
++    for name, n in nodes.items():
++        check(not any(n.get(k) for k in ('disabled','credentials','executeOnce','retryOnFail','continueOnFail'))
++              and n.get('onError','stopWorkflow') == 'stopWorkflow', name + ': options incompatibles')
++        kind = n['type']
++        p = n['parameters']
++        out = edges.get(name, {})
++        branches = out.get('main', [])
++        check(out.keys() <= {'main'} and len(branches) <= (2 if kind == 'n8n-nodes-base.if' else 1),
++              name + ': sorties invalides')
++        targets = []
++        graph[name] = []
++        for port in branches:
++            check(len(port) <= 1, "diffusion multiple non prise en charge")
++            target = 'done'
++            if port:
++                link = port[0]
++                dst = link['node']
++                check(link['type'] == 'main' and link['index'] == 0 and dst in nodes, "liaison invalide")
++                graph[name].append(dst)
++                target = 'step%d' % index[dst]
++            targets.append(target)
++        targets += ['done','done']
++        code.append('step%d: {' % index[name])
++        if kind == 'n8n-nodes-base.manualTrigger':
++            starts.append(name)
++        elif kind == 'n8n-nodes-base.set':
++            check(3 <= n['typeVersion'] < 4 and p.keys() <= {'assignments','includeOtherFields','options','mode'}
++                  and not p.get('options') and p.get('mode','manual') == 'manual', name + ': Set v3 manuel requis')
++            assignments = {}
++            for a in p['assignments']['assignments']:
++                key = field(a['name'])
++                check(a['type'] == 'string' and key not in assignments, 'affectation string unique requise')
++                assignments[key] = literal(a['value'])
++            if not p.get('includeOtherFields',False):
++                code.append('    clear_fields();')
++            for key, value in assignments.items():
++                code.append('    %s = %s;' % (key, value))
++        elif kind == 'n8n-nodes-base.if':
++            c = p['conditions']
++            check(2 <= n['typeVersion'] < 3 and len(c['conditions']) == 1 and
++                  c.get('options',{}).get('caseSensitive', True) is True and not p.get('options')
++                  and not p.get('looseTypeValidation'), 'IF v2 sensible à la casse requis')
++            rule = c['conditions'][0]
++            m = re.fullmatch(r'=\{\{\s*\$json\.(\w+)\s*\}\}', rule['leftValue'])
++            op = rule['operator']
++            check(m and op['type']=='string' and op['operation'] in ('equals','notEquals'), 'IF string non reconnu')
++            key = field(m[1])
++            cmp = '==' if op['operation']=='equals' else '!='
++            code += [f'    if (!{key}) {{ u_puts("Missing field: {m[1]}\\n"); return; }}',
++                     f'    if (u_strcmp({key}, {literal(rule["rightValue"])}) {cmp} 0) goto {targets[0]};']
++            targets.pop(0)
++        elif kind == 'n8n-nodes-base.stopAndError':
++            check(p.get('errorType','errorMessage')=='errorMessage', 'message texte requis')
++            code.append('    u_puts("Error: " %s "\\n"); return;' % literal(p['errorMessage']))
++        elif kind == 'n8n-nodes-nexos.nexOs':
++            check(p.get('operation','system') == 'system', 'seul system est disponible en EL0')
++            code.append('    print_sysinfo();')
++        else:
++            check(kind == 'n8n-nodes-base.noOp', 'type non pris en charge: ' + kind)
++        code += ['    goto %s;' % targets[0], '}']
++
++    check(len(starts)==1 and len(fields)<=64, "un Manual Trigger et 64 champs maximum")
++    seen = set()
++    def visit(name, path):
++        check(name not in path, 'cycle détecté')
++        if name not in seen:
++            seen.add(name)
++            for dst in graph[name]:
++                visit(dst, path | {name})
++    visit(starts[0], set())
++    check(len(seen)==len(nodes), 'nœud inaccessible')
++    return '\n'.join(['/* Generated by n8n/compile.py */'] +
++        [f'static const char *v{i};' for i in fields.values()] +
++        ['static void clear_fields(void) {'] + [f'    v{i} = NULL;' for i in fields.values()] +
++        ['}', 'static void run_n8n(void) {','    clear_fields();',f'    goto step{index[starts[0]]};'] +
++        code + ['done:', '    u_puts("Result\\n");'] +
++        [f'    if (v{i}) {{ u_puts("{k}="); u_puts(v{i}); u_puts("\\n"); }}' for k,i in fields.items()] + ['}', ''])
++
++
++if __name__ == '__main__':
++    try:
++        src, dst = sys.argv[1:]
++        Path(dst).write_text(compile_flow(json.loads(Path(src).read_text())))
++    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
++        sys.exit(f'n8n: {exc}')
+diff --git a/n8n/example.json b/n8n/example.json
+new file mode 100644
+index 0000000..7d3ea9d
+--- /dev/null
++++ b/n8n/example.json
+@@ -0,0 +1,137 @@
++{
++  "name": "Diagnostic NexOS",
++  "nodes": [
++    {
++      "name": "Start",
++      "type": "n8n-nodes-base.manualTrigger",
++      "typeVersion": 1,
++      "parameters": {},
++      "position": [
++        0,
++        0
++      ]
++    },
++    {
++      "name": "Config",
++      "type": "n8n-nodes-base.set",
++      "typeVersion": 3.4,
++      "parameters": {
++        "assignments": {
++          "assignments": [
++            {
++              "id": "1",
++              "name": "mode",
++              "value": "status",
++              "type": "string"
++            }
++          ]
++        }
++      },
++      "position": [
++        220,
++        0
++      ]
++    },
++    {
++      "name": "Check",
++      "type": "n8n-nodes-base.if",
++      "typeVersion": 2.2,
++      "parameters": {
++        "conditions": {
++          "options": {
++            "caseSensitive": true,
++            "typeValidation": "strict",
++            "version": 2,
++            "leftValue": ""
++          },
++          "conditions": [
++            {
++              "id": "2",
++              "leftValue": "={{ $json.mode }}",
++              "operator": {
++                "type": "string",
++                "operation": "equals"
++              },
++              "rightValue": "status"
++            }
++          ],
++          "combinator": "and"
++        }
++      },
++      "position": [
++        440,
++        0
++      ]
++    },
++    {
++      "name": "NexOS",
++      "type": "n8n-nodes-nexos.nexOs",
++      "typeVersion": 1,
++      "parameters": {
++        "operation": "system"
++      },
++      "position": [
++        660,
++        -100
++      ]
++    },
++    {
++      "name": "Error",
++      "type": "n8n-nodes-base.stopAndError",
++      "typeVersion": 1,
++      "parameters": {
++        "errorMessage": "Invalid mode"
++      },
++      "position": [
++        660,
++        100
++      ]
++    }
++  ],
++  "connections": {
++    "Start": {
++      "main": [
++        [
++          {
++            "node": "Config",
++            "type": "main",
++            "index": 0
++          }
++        ]
++      ]
++    },
++    "Config": {
++      "main": [
++        [
++          {
++            "node": "Check",
++            "type": "main",
++            "index": 0
++          }
++        ]
++      ]
++    },
++    "Check": {
++      "main": [
++        [
++          {
++            "node": "NexOS",
++            "type": "main",
++            "index": 0
++          }
++        ],
++        [
++          {
++            "node": "Error",
++            "type": "main",
++            "index": 0
++          }
++        ]
++      ]
++    }
++  },
++  "active": false,
++  "settings": {
++    "executionOrder": "v1"
++  }
++}
+\ No newline at end of file
+diff --git a/n8n/package.json b/n8n/package.json
+new file mode 100644
+index 0000000..53fe6ce
+--- /dev/null
++++ b/n8n/package.json
+@@ -0,0 +1,12 @@
++{
++  "name": "n8n-nodes-nexos",
++  "version": "0.1.0",
++  "description": "Read NexOS diagnostics over HTTPS",
++  "keywords": ["n8n-community-node-package"],
++  "files": ["NexOs.node.js", "NexOsApi.credentials.js"],
++  "n8n": {
++    "n8nNodesApiVersion": 1,
++    "nodes": ["NexOs.node.js"],
++    "credentials": ["NexOsApi.credentials.js"]
++  }
++}
+diff --git a/n8n/test.js b/n8n/test.js
+new file mode 100644
+index 0000000..e02f992
+--- /dev/null
++++ b/n8n/test.js
+@@ -0,0 +1,20 @@
++const assert = require('node:assert/strict');
++const {NexOs} = require('./NexOs.node');
++const ctx = {
++  getInputData:()=>[{},{}],
++  getCredentials:()=>({url:'https://nexos.local',token:'test'}),
++  getNodeParameter:(_,i)=>['system','tasks'][i],
++  helpers:{httpRequest(opts){
++    assert.equal(opts.headers.Authorization,'Bearer test');
++    assert.equal(opts.disableFollowRedirect,true);
++    return opts.url;
++  }},
++};
++(async()=>{
++  const node = new NexOs();
++  const [res] = await node.execute.call(ctx);
++  assert.deepEqual(res.map(r=>r.json.data),['https://nexos.local/api/v1/system','https://nexos.local/api/v1/tasks']);
++  await assert.rejects(node.execute.call({...ctx,getNodeParameter:()=>'../login'}));
++  await assert.rejects(node.execute.call({...ctx,getCredentials:()=>({url:'http://host',token:'test'})}));
++  console.log('NexOS node mock OK');
++})();
+diff --git a/n8n/test.py b/n8n/test.py
+new file mode 100644
+index 0000000..cc84656
+--- /dev/null
++++ b/n8n/test.py
+@@ -0,0 +1,30 @@
++import json
++import subprocess
++import tempfile
++from pathlib import Path
++from compile import compile_flow
++
++base = Path(__file__).parent
++flow = json.loads((base/'example.json').read_text())
++assert compile_flow(flow) == (base.parent/'userspace/workflow.h').read_text()
++with tempfile.TemporaryDirectory() as tmp:
++    for mode, expected in [('status','SYS\nResult\nmode=status\n'),('bad','Error: Invalid mode\n')]:
++        flow['nodes'][1]['parameters']['assignments']['assignments'][0]['value'] = mode
++        source = """
++#include <stdio.h>
++#include <string.h>
++#define u_strcmp strcmp
++#define u_puts(s) fputs(s,stdout)
++#define print_sysinfo() puts("SYS")
++""" + compile_flow(flow) + 'int main(void){run_n8n();run_n8n();}'
++        exe = tmp+'/test'
++        subprocess.run(['cc','-Wall','-Werror','-x','c','-','-o',exe],input=source,text=True,check=True)
++        assert subprocess.check_output([exe],text=True) == expected*2
++for target, error in [('Start','cycle'),('Missing','liaison')]:
++    flow['connections']['Check']['main'][0][0]['node'] = target
++    try:
++        compile_flow(flow)
++        raise AssertionError('invalid graph accepted')
++    except ValueError as exc:
++        assert error in str(exc)
++print('EL0 workflow tests OK')
+diff --git a/userspace/init.c b/userspace/init.c
+index 067c01c..76198d8 100644
+--- a/userspace/init.c
++++ b/userspace/init.c
+@@ -97,11 +97,14 @@ static void print_sysinfo(void) {
+     }
+ }
+ 
++#include "workflow.h"
++
+ static void run_command(const char *cmd) {
+     if (cmd[0] == 0) {
+         return;
+     } else if (u_strcmp(cmd, "help") == 0) {
+         u_puts("NexOS EL0 Shell commands:\n");
++        u_puts("  n8n                - run embedded workflow\n");
+         u_puts("  help               - show this help\n");
+         u_puts("  uname              - print OS & privilege level\n");
+         u_puts("  pid                - print current EL0 task ID\n");
+@@ -329,6 +332,8 @@ static void run_command(const char *cmd) {
+         } else {
+             u_puts("ai command unavailable/failed\n");
+         }
++    } else if (u_strcmp(cmd, "n8n") == 0) {
++        run_n8n();
+     } else if (u_strcmp(cmd, "users") == 0) {
+         char out[1024];
+         long n = nexos_syscall(SYS_SECURITY, 2, (uint64_t)(uintptr_t)out, sizeof(out) - 1);
+diff --git a/userspace/workflow.h b/userspace/workflow.h
+new file mode 100644
+index 0000000..0f5c69b
+--- /dev/null
++++ b/userspace/workflow.h
+@@ -0,0 +1,33 @@
++/* Generated by n8n/compile.py */
++static const char *v0;
++static void clear_fields(void) {
++    v0 = NULL;
++}
++static void run_n8n(void) {
++    clear_fields();
++    goto step0;
++step0: {
++    goto step1;
++}
++step1: {
++    clear_fields();
++    v0 = "\163\164\141\164\165\163";
++    goto step2;
++}
++step2: {
++    if (!v0) { u_puts("Missing field: mode\n"); return; }
++    if (u_strcmp(v0, "\163\164\141\164\165\163") == 0) goto step3;
++    goto step4;
++}
++step3: {
++    print_sysinfo();
++    goto done;
++}
++step4: {
++    u_puts("Error: " "\111\156\166\141\154\151\144\040\155\157\144\145" "\n"); return;
++    goto done;
++}
++done:
++    u_puts("Result\n");
++    if (v0) { u_puts("mode="); u_puts(v0); u_puts("\n"); }
++}
